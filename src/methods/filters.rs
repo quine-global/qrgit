@@ -14,8 +14,8 @@ use rkyv::{
 };
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-// pub fn format_time(s: impl Borrow<time::OffsetDateTime>) -> Result<String, askama::Error> {
-pub fn format_time(s: impl Into<Timestamp>) -> Result<String, askama::Error> {
+#[askama::filter_fn]
+pub fn format_time(s: impl Into<Timestamp>, _: &dyn askama::Values) -> Result<String, askama::Error> {
     let s = s.into().0;
 
     (*s.borrow())
@@ -32,34 +32,44 @@ pub fn branch_query(branch: Option<&str>) -> String {
     }
 }
 
-pub fn timeago(s: impl Into<Timestamp>) -> Result<String, askama::Error> {
+#[askama::filter_fn]
+pub fn timeago(s: impl Into<Timestamp>, _: &dyn askama::Values) -> Result<String, askama::Error> {
     let timestamp = s.into();
     let now = OffsetDateTime::now_utc();
     let duration = (now - timestamp.0)
         .try_into()
         .unwrap_or_else(|_| std::time::Duration::from_secs(0));
 
-    Ok(timeago::Formatter::new().convert(duration))
+    Ok(::timeago::Formatter::new().convert(duration))
 }
 
-pub fn file_perms(s: u16) -> Result<String, askama::Error> {
+#[askama::filter_fn]
+pub fn file_perms(s: u16, _: &dyn askama::Values) -> Result<String, askama::Error> {
     Ok(unix_mode::to_string(u32::from(s)))
 }
 
-pub fn truncate_commit_summary(summary: &str) -> Result<String, askama::Error> {
+#[askama::filter_fn]
+pub fn truncate_commit_summary(
+    summary: &str,
+    _: &dyn askama::Values,
+) -> Result<String, askama::Error> {
+    Ok(truncate_summary(summary))
+}
+
+fn truncate_summary(summary: &str) -> String {
     const MAX_LEN: usize = 80;
     const SUFFIX: &str = "...";
 
     let len = summary.chars().count();
     if len <= MAX_LEN {
-        return Ok(summary.to_string());
+        return summary.to_string();
     }
 
     let truncated = summary
         .chars()
         .take(MAX_LEN.saturating_sub(SUFFIX.len()))
         .collect::<String>();
-    Ok(format!("{truncated}{SUFFIX}"))
+    format!("{truncated}{SUFFIX}")
 }
 
 pub struct DisplayHexBuffer<const N: usize>(pub const_hex::Buffer<N>);
@@ -71,17 +81,20 @@ impl<const N: usize> Display for DisplayHexBuffer<N> {
 }
 
 /// A path for a link's URL, each part percent-encoded (`#`, `?`, spaces).
-pub fn urlpath(s: impl Display) -> Result<String, askama::Error> {
+#[askama::filter_fn]
+pub fn urlpath(s: impl Display, _: &dyn askama::Values) -> Result<String, askama::Error> {
     Ok(crate::git::url_path(&s.to_string()))
 }
 
-pub fn hex(s: &[u8; 20]) -> Result<DisplayHexBuffer<20>, askama::Error> {
+#[askama::filter_fn]
+pub fn hex(s: &[u8; 20], _: &dyn askama::Values) -> Result<DisplayHexBuffer<20>, askama::Error> {
     let mut buf = const_hex::Buffer::new();
     buf.format(s);
     Ok(DisplayHexBuffer(buf))
 }
 
-pub fn gravatar(email: &str) -> Result<&'static str, askama::Error> {
+#[askama::filter_fn]
+pub fn gravatar(email: &str, _: &dyn askama::Values) -> Result<&'static str, askama::Error> {
     static CACHE: LazyLock<ArcSwap<hashbrown::HashMap<&'static str, &'static str>>> =
         LazyLock::new(|| ArcSwap::new(Arc::new(hashbrown::HashMap::new())));
 
@@ -157,17 +170,17 @@ impl From<OffsetDateTime> for Timestamp {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_commit_summary;
+    use super::truncate_summary;
 
     #[test]
     fn short_summary_is_unchanged() {
-        assert_eq!(truncate_commit_summary("short").unwrap(), "short");
+        assert_eq!(truncate_summary("short"), "short");
     }
 
     #[test]
     fn long_summary_is_truncated_with_ascii_ellipsis() {
         let input = "a".repeat(81);
-        let output = truncate_commit_summary(&input).unwrap();
+        let output = truncate_summary(&input);
 
         assert_eq!(output.len(), 80);
         assert!(output.ends_with("..."));
