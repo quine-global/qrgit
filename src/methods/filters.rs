@@ -24,14 +24,6 @@ pub fn format_time(s: impl Into<Timestamp>, _: &dyn askama::Values) -> Result<St
         .map_err(askama::Error::Custom)
 }
 
-pub fn branch_query(branch: Option<&str>) -> String {
-    if let Some(b) = branch {
-        format!("?h={b}")
-    } else {
-        String::new()
-    }
-}
-
 #[askama::filter_fn]
 pub fn timeago(s: impl Into<Timestamp>, _: &dyn askama::Values) -> Result<String, askama::Error> {
     let timestamp = s.into();

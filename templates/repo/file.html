@@ -1,5 +1,4 @@
 {% extends "repo/base.html" %}
-{% import "macros/link.html" as link %}
 {% import "macros/breadcrumbs.html" as breadcrumbs %}
 {% import "macros/sidebar_toggle.html" as sidebar_toggle %}
 
@@ -11,11 +10,11 @@
 {% block tree_nav_class %}active{% endblock %}
 
 {% block subnav %}
-    {% call breadcrumbs::breadcrumbs(repo_path, filters::branch_query(branch.as_deref())) %}{% endcall %}
+    {% call breadcrumbs::breadcrumbs(repo_path, query) %}{% endcall %}
 {% endblock %}
 
 {% block extra_nav_links %}
-    <a href="?raw=true{% call link::maybe_branch_suffix(branch) %}{% endcall %}">plain</a>
+    <a href="{{ query.raw_link() }}">plain</a>
 {% endblock %}
 
 {% block content %}

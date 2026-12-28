@@ -35,7 +35,7 @@ use yoke::{Yoke, Yokeable};
 
 
 use crate::{
-    methods::filters::DisplayHexBuffer,
+    methods::{filters::DisplayHexBuffer, repo::NotFound},
     syntax_highlight::{ComrakHighlightAdapter, FileIdentifier, format_file, format_file_inner},
     unified_diff_builder::{Callback, UnifiedDiffBuilder},
 };
@@ -175,7 +175,7 @@ impl OpenRepository {
                 repo.find_tree(tree_id)
                     .context("Couldn't find tree with given id")?
             } else if let Some(branch) = &self.branch {
-                repo.find_reference(branch.as_ref())?
+                find_ref(&repo, branch)?
                     .peel_to_tree()
                     .context("Couldn't find tree for reference")?
             } else {
@@ -188,7 +188,7 @@ impl OpenRepository {
             if let Some(path) = path.as_ref() {
                 let item = tree
                     .peel_to_entry_by_path(path)?
-                    .context("Path doesn't exist in tree")?;
+                    .ok_or_else(|| NotFound("Path doesn't exist in tree".into()))?;
                 let object = item.object().context("Path in tree isn't an object")?;
 
                 match object.kind {
@@ -222,6 +222,20 @@ impl OpenRepository {
         .context("Failed to join Tokio task")?
     }
 
+    /// The git tree of a tag's commit.
+    #[instrument(skip(self))]
+    pub async fn tag_tree(self: Arc<Self>, tag: Arc<str>) -> Result<ObjectId> {
+        tokio::task::spawn_blocking(move || {
+            let repo = self.repo.to_thread_local();
+            let tree = find_ref(&repo, &format!("refs/tags/{tag}"))?
+                .peel_to_tree()
+                .context("Couldn't find tree for tag")?;
+            Ok(tree.id)
+        })
+        .await
+        .context("Failed to join Tokio task")?
+    }
+
     #[instrument(skip(self))]
     pub async fn tag_info(self: Arc<Self>) -> Result<Yoke<DetailedTag<'static>, Vec<u8>>> {
         tokio::task::spawn_blocking(move || {
@@ -229,10 +243,7 @@ impl OpenRepository {
             let repo = self.repo.to_thread_local();
             let ref_name = format!("refs/tags/{tag_name}");
 
-            let tag = match repo
-                .find_reference(&ref_name)
-                .context("Given tag does not exist in repository")?
-                .peel_to_tag()
+            let tag = match find_ref(&repo, &ref_name)?.peel_to_tag()
             {
                 Ok(tag) => tag.detach().data,
                 Err(error) => lightweight_tag_object_data(&repo, &ref_name, &tag_name)
@@ -353,7 +364,7 @@ impl OpenRepository {
             let repo = self.repo.to_thread_local();
 
             let mut head = if let Some(reference) = &self.branch {
-                repo.find_reference(reference.as_ref())?
+                find_ref(&repo, reference)?
             } else {
                 repo.find_reference("HEAD")
                     .context("Couldn't find HEAD of repository")?
@@ -396,9 +407,12 @@ impl OpenRepository {
             let repo = self.repo.to_thread_local();
 
             let tree = if let Some(commit) = commit {
-                repo.find_commit(commit)?.tree()?
+                repo.try_find_object(commit)?
+                    .ok_or_else(|| NotFound(format!("Couldn't find commit '{commit}'")))?
+                    .try_into_commit()?
+                    .tree()?
             } else if let Some(reference) = &self.branch {
-                repo.find_reference(reference.as_ref())?.peel_to_tree()?
+                find_ref(&repo, reference)?.peel_to_tree()?
             } else {
                 repo.find_reference("HEAD")
                     .context("Couldn't find HEAD of repository")?
@@ -541,21 +555,38 @@ fn resolve_commit_id(
             .id);
     }
 
-    anyhow::ensure!(
-        commit.len() >= 6,
-        "No branch or tag called '{commit}', and commit hashes must be at least 6 characters long"
-    );
+    if commit.len() < 6 {
+        return Err(NotFound(format!(
+            "No branch or tag called '{commit}', and commit hashes must be at least 6 characters long"
+        ))
+        .into());
+    }
 
-    let prefix = gix::hash::Prefix::from_hex(commit).context("Invalid commit hash")?;
+    let prefix = gix::hash::Prefix::from_hex(commit)
+        .map_err(|_| NotFound(format!("No branch, tag or commit called '{commit}'")))?;
 
     match repo.objects.lookup_prefix(prefix, None) {
         Ok(Some(Ok(oid))) => Ok(oid),
         Ok(Some(Err(()))) => Err(anyhow!(
             "Commit hash '{commit}' is ambiguous, please specify more characters"
         )),
-        Ok(None) => Err(anyhow!("Couldn't find commit with hash '{commit}'")),
+        Ok(None) => Err(NotFound(format!("Couldn't find commit with hash '{commit}'")).into()),
         Err(err) => Err(anyhow!("Failed to resolve commit hash '{commit}': {err}")),
     }
+}
+
+/// A branch or tag, by its short or full name; `NotFound` if there's none,
+/// or if git wouldn't allow the name.
+fn find_ref<'r>(repo: &'r gix::Repository, name: &str) -> Result<gix::Reference<'r>> {
+    let not_found = || {
+        NotFound(match name.strip_prefix("refs/tags/") {
+            Some(tag) => format!("No tag called '{tag}'"),
+            None => format!("No branch or tag called '{name}'"),
+        })
+    };
+    let partial = <&gix::refs::PartialNameRef>::try_from(name).map_err(|_| not_found())?;
+
+    Ok(repo.try_find_reference(partial)?.ok_or_else(not_found)?)
 }
 
 fn take_oid(v: ObjectId) -> Result<[u8; 20]> {

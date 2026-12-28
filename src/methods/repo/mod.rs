@@ -304,10 +304,27 @@ impl IntoResponse for RepositoryNotFound {
     }
 }
 
+/// What the URL names (a file, branch, tag or revision) isn't there: a 404,
+/// where every other error is a 500. Found through any context around it.
+#[derive(Clone, Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 pub struct Error(anyhow::Error);
 
 impl From<Arc<anyhow::Error>> for Error {
     fn from(e: Arc<anyhow::Error>) -> Self {
+        if let Some(not_found) = e.downcast_ref::<NotFound>() {
+            return Self(not_found.clone().into());
+        }
+
         Self(anyhow::Error::msg(format!("{e:?}")))
     }
 }
@@ -326,6 +343,10 @@ impl From<Error> for anyhow::Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if let Some(NotFound(message)) = self.0.downcast_ref::<NotFound>() {
+            return (StatusCode::NOT_FOUND, message.clone()).into_response();
+        }
+
         (StatusCode::INTERNAL_SERVER_ERROR, format!("{:?}", self.0)).into_response()
     }
 }
@@ -333,4 +354,31 @@ impl IntoResponse for Error {
 pub struct Refs {
     heads: BTreeMap<String, CommitWithTags>,
     tags: Vec<(YokedString, YokedTag)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use anyhow::{Context, anyhow};
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    use super::{Error, NotFound};
+
+    #[test]
+    fn missing_things_are_404_and_faults_500() {
+        let missing = || anyhow::Error::from(NotFound("no such file".into()));
+        let status = |e: Error| e.into_response().status();
+
+        assert_eq!(status(missing().into()), StatusCode::NOT_FOUND);
+        assert_eq!(status(Arc::new(missing()).into()), StatusCode::NOT_FOUND);
+
+        let wrapped = Err::<(), _>(missing()).context("outer").unwrap_err();
+        assert_eq!(status(wrapped.into()), StatusCode::NOT_FOUND);
+
+        assert_eq!(
+            status(anyhow!("disk on fire").into()),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }

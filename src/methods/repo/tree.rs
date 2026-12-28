@@ -1,4 +1,4 @@
-use anyhow::{Context, bail};
+use anyhow::Context;
 use askama::Template;
 use axum::{Extension, extract::Query, response::IntoResponse};
 use gix::ObjectId;
@@ -21,7 +21,7 @@ use crate::{
     into_response,
     methods::{
         filters,
-        repo::{ChildPath, Repository, RepositoryPath, Result},
+        repo::{ChildPath, NotFound, Repository, RepositoryPath, Result},
     },
 };
 
@@ -134,28 +134,48 @@ pub async fn handle(
     let (query, repo, tree_id) = tokio::task::spawn_blocking(move || {
         let tree_id = if let Some(id) = query.id.as_deref() {
             let oid = ObjectId::from_hex(id.as_bytes())
-                .context("Failed to parse tree hash")?;
+                .map_err(|_| NotFound(format!("'{id}' isn't a tree hash")))?;
             anyhow::ensure!(
                 matches!(oid.kind(), gix::hash::Kind::Sha1),
                 "SHA-256 object IDs are not yet supported"
             );
-            Tree::find(&db, oid)
+            let tree_id = Tree::find(&db, oid)
                 .context("Failed to lookup tree")?
-                .context("Couldn't find tree with given id")?
+                .ok_or_else(|| NotFound("Couldn't find tree with given id".into()))?;
+            Some(tree_id)
         } else {
             let repository = crate::database::schema::repository::Repository::open(&db, &*repo)?
                 .context("Repository does not exist")?;
-            let commit = get_branch_commits(&repository, &db, query.branch.as_deref(), 1, 0)?
-                .into_iter()
-                .next()
-                .context("Branch not found")?;
-            commit.get().tree.to_native()
+            get_branch_commits(&repository, &db, query.branch.as_deref(), 1, 0)?
+                .first()
+                .map(|commit| commit.get().tree.to_native())
         };
 
         Ok::<_, anyhow::Error>((query, repo, tree_id))
     })
     .await
     .context("failed to join tree_id task")??;
+
+    // Tags have no commits in the index, only their trees: look a tag's up by
+    // git's id.
+    let tree_id = match (tree_id, query.branch.clone()) {
+        (Some(tree_id), _) => tree_id,
+        (None, None) => return Err(anyhow::Error::from(NotFound("Branch not found".into())).into()),
+        (None, Some(name)) => {
+            let oid = git
+                .clone()
+                .repo(repository_path.clone(), None)
+                .await?
+                .tag_tree(name.clone())
+                .await?;
+            let db = db_orig.clone();
+            tokio::task::spawn_blocking(move || Tree::find(&db, oid))
+                .await
+                .context("failed to join tag tree task")?
+                .context("Failed to lookup tree")?
+                .ok_or_else(|| anyhow::Error::from(NotFound(format!("The files at '{name}' aren't indexed"))))?
+        }
+    };
 
     let db = db_orig.clone();
     let (repo, child_path, lookup_result) = tokio::task::spawn_blocking(move || {
@@ -192,7 +212,9 @@ pub async fn handle(
             .try_collect::<_, Vec<_>, _>()?;
 
         if tree_items.is_empty() {
-            bail!("Path doesn't exist in tree");
+            return Err(anyhow::Error::from(NotFound(
+                "Path doesn't exist in tree".into(),
+            )));
         }
 
         Ok::<_, anyhow::Error>((repo, child_path, LookupResult::Children(tree_items)))
@@ -243,4 +265,26 @@ pub async fn handle(
             })))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UriQuery;
+
+    #[test]
+    fn raw_link_keeps_the_revision() {
+        let link = |id: Option<&str>, branch: Option<&str>| {
+            UriQuery {
+                id: id.map(Into::into),
+                raw: false,
+                branch: branch.map(Into::into),
+            }
+            .raw_link()
+        };
+
+        assert_eq!(link(None, None), "?raw=true");
+        assert_eq!(link(Some("abc"), None), "?id=abc&raw=true");
+        assert_eq!(link(None, Some("v1")), "?h=v1&raw=true");
+        assert_eq!(link(Some("abc"), Some("v1")), "?id=abc&h=v1&raw=true");
+    }
 }
