@@ -197,6 +197,9 @@ impl OpenRepository {
 
                         let content = match (formatted, simdutf8::basic::from_utf8(&blob.data)) {
                             (true, Err(_)) => Content::Binary(vec![]),
+                            (true, Ok(data)) if data.len() > MAX_DISPLAY_BYTES => {
+                                Content::TooLarge(data.len())
+                            }
                             (true, Ok(data)) => Content::Text(Cow::Owned(format_file(
                                 data,
                                 FileIdentifier::Path(path.as_path()),
@@ -716,10 +719,17 @@ pub struct FileWithContent {
     pub content: Content,
 }
 
+/// The largest file shown on its page; past it, the page links to the raw
+/// file instead. Every line is wrapped in markup and the whole page is built
+/// in memory, so a few big files at once ran the process out of it.
+const MAX_DISPLAY_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug)]
 pub enum Content {
     Text(Cow<'static, str>),
     Binary(Vec<u8>),
+    /// Text too large for a page (its size in bytes). Never for raw files.
+    TooLarge(usize),
 }
 
 impl IntoResponse for Content {
@@ -735,6 +745,7 @@ impl IntoResponse for Content {
 
                 (headers, t).into_response()
             }
+            Self::TooLarge(_) => http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Self::Binary(b) => {
                 let headers = [(
                     http::header::CONTENT_TYPE,

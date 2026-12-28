@@ -183,15 +183,24 @@ pub fn format_file(content: &str, identifier: FileIdentifier<'_>) -> anyhow::Res
     Ok(out)
 }
 
+/// The largest text that's syntax-highlighted; past it, it's shown plain.
+/// Highlighting minified code makes a span of nearly every character: an
+/// 11.6 MB bundle became a 197 MB page and took 1 GB of memory.
+const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
+
 pub fn format_file_inner(
     out: &mut String,
     content: &str,
     identifier: FileIdentifier<'_>,
     code_tag: bool,
 ) -> anyhow::Result<()> {
-    let config = match identifier {
-        FileIdentifier::Path(v) => fetch_highlighter_config(v),
-        FileIdentifier::Token(v) => fetch_highlighter_config_by_token(v),
+    let config = if content.len() > MAX_HIGHLIGHT_BYTES {
+        None
+    } else {
+        match identifier {
+            FileIdentifier::Path(v) => fetch_highlighter_config(v),
+            FileIdentifier::Token(v) => fetch_highlighter_config_by_token(v),
+        }
     };
 
     let Some(config) = config else {
@@ -301,5 +310,17 @@ mod tests {
         assert!(out.contains(">1<"), "missing line number 1: {out:?}");
         assert!(out.contains(">2<"), "missing line number 2: {out:?}");
         assert!(!out.contains(">0<"), "line number 0 present: {out:?}");
+    }
+
+    #[test]
+    fn large_files_are_not_highlighted() {
+        let path = FileIdentifier::Path(Path::new("foo.js"));
+        let small = "let a = 1;\n";
+        let large = small.repeat(super::MAX_HIGHLIGHT_BYTES / small.len() + 1);
+
+        assert!(format_file(small, path).unwrap().contains("highlight"));
+        let out = format_file(&large, path).unwrap();
+        assert!(!out.contains("highlight"));
+        assert!(out.contains("let a = 1;"));
     }
 }

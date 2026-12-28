@@ -36,6 +36,15 @@ pub struct UriQuery {
     branch: Option<Arc<str>>,
 }
 
+impl UriQuery {
+    /// The query for the raw file at this same tree and branch.
+    pub fn raw_link(&self) -> String {
+        let query = self.to_string();
+        let separator = if query.is_empty() { '?' } else { '&' };
+        format!("{query}{separator}raw=true")
+    }
+}
+
 impl Display for UriQuery {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut prefix = "?";

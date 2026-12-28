@@ -33,6 +33,8 @@
                     {{- content|safe -}}
                 {%- when crate::git::Content::Binary with (_) -%}
                     &lt;binary file not displayed&gt;
+                {%- when crate::git::Content::TooLarge with (bytes) -%}
+                    &lt;file too large to display ({{ bytes / 1024 / 1024 }} MiB): <a href="{{ query.raw_link() }}" rel="nofollow">view it raw</a>&gt;
             {%- endmatch -%}
         </pre>
     </div>
