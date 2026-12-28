@@ -60,6 +60,16 @@ mod syntax_highlight;
 mod theme;
 mod unified_diff_builder;
 
+/// jemalloc, for the whole process: the crate's `unprefixed_malloc` feature
+/// makes it `malloc` for the C and C++ in here too (tree-sitter's parser,
+/// `RocksDB`). glibc's kept what a burst of large pages freed, spread over its
+/// per-thread arenas; jemalloc gives it back to the system after a while
+/// (`MALLOC_CONF`'s `dirty_decay_ms`, 10 seconds unless set), from background
+/// threads, so also when idle.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const CRATE_VERSION: &str = clap::crate_version!();
 
 const GLOBAL_CSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/statics/css/style.css"));

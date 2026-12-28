@@ -96,5 +96,8 @@ zlib-ng = ["flate2/zlib-ng", "gix/zlib-ng"]
 anyhow = "1.0"
 rsass = "0.29.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms", "background_threads"] }
+
 [package.metadata.deb]
 section = "web"
