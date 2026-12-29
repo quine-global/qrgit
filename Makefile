@@ -1,5 +1,5 @@
 VERSION = v$(shell cargo pkgid | cut -d'#' -f2)
-CONTAINER = codeberg.org/kallisti5/gitore
+CONTAINER = forge.in.quineglobal.com/quine-global/rgit
 ENGINE = podman
 
 default:

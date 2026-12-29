@@ -218,7 +218,7 @@ pub struct Args {
     #[clap(short, long, env = "DB_STORE", value_parser)]
     db_store: PathBuf,
     /// Optional path (relative to cwd) to a plain text file containing a list of repositories relative to the `scan_path`
-    /// that are allowed to be exposed by gitore.
+    /// that are allowed to be exposed by qrgit.
     #[clap(long, env = "REPOSITORY_LIST")]
     repository_list: Option<PathBuf>,
     /// Configures the metadata refresh interval (eg. "never" or "60s")

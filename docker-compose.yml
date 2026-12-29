@@ -1,14 +1,15 @@
 version: '3'
 services:
-  rgit:
-    image: codeberg.org/kallisti5/gitore:latest
+  qrgit:
+    build: .
+    image: qrgit
     volumes:
       - /volume/git:/git
     ports:
       - 8000:8000
     environment:
       - REFRESH_INTERVAL=5m
-      - DB_STORE=/tmp/rgit.db
+      - DB_STORE=/tmp/qrgit.db
       - SCAN_PATH=/git
       - BIND_ADDRESS="[::]:8000"
     restart: unless-stopped
