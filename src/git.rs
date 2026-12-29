@@ -18,6 +18,7 @@ use linkify::{LinkFinder, LinkKind};
 use moka::future::Cache;
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::VecDeque,
     ffi::OsStr,
     fmt::{self, Arguments, Write},
@@ -97,9 +98,14 @@ impl Git {
     #[instrument]
     pub fn new() -> Self {
         Self {
+            // By size, not count: a plain diff can be tens of megabytes.
             commits: Cache::builder()
                 .time_to_live(Duration::from_secs(30))
-                .max_capacity(100)
+                .weigher(|_, commit: &Arc<Commit>| {
+                    u32::try_from(commit.diff.len() + commit.diff_stats.len() + 1024)
+                        .unwrap_or(u32::MAX)
+                })
+                .max_capacity(MAX_CACHED_DIFF_BYTES)
                 .build_with_hasher(hashbrown::hash_map::DefaultHashBuilder::default()),
             readme_cache: Cache::builder()
                 .time_to_live(Duration::from_secs(30))
@@ -945,6 +951,42 @@ impl CommitInner<'_> {
     }
 }
 
+/// How much of the commit cache's diffs to keep, in bytes.
+const MAX_CACHED_DIFF_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A diff page is syntax-highlighted up to here, which makes it about nine
+/// times bigger, and shown up to `MAX_DISPLAY_BYTES`. A commit of generated
+/// pages (75 MB of diff) was a 647 MB page and took 2.5 GB of memory.
+const MAX_HIGHLIGHTED_DIFF_BYTES: usize = 512 * 1024;
+
+/// What a line's markup counts for, so that many short lines add up too.
+const DIFF_LINE_OVERHEAD: usize = 40;
+
+/// How much of a diff page has been written, over all of its files.
+#[derive(Default)]
+struct DiffBudget {
+    used: Cell<usize>,
+    truncated: Cell<bool>,
+}
+
+impl DiffBudget {
+    /// Whether `data` is to be shown. After the first thing that doesn't fit,
+    /// nothing is, so that what's left out is all at the end.
+    fn take(&self, data: &str) -> bool {
+        let used = self.used.get() + data.len() + DIFF_LINE_OVERHEAD;
+        if self.truncated.get() || used > MAX_DISPLAY_BYTES {
+            self.truncated.set(true);
+            return false;
+        }
+        self.used.set(used);
+        true
+    }
+
+    fn highlight(&self) -> bool {
+        self.used.get() <= MAX_HIGHLIGHTED_DIFF_BYTES
+    }
+}
+
 #[instrument(skip(repo, commit))]
 fn fetch_diff_and_stats(
     repo: &gix::Repository,
@@ -974,6 +1016,7 @@ fn fetch_diff_and_stats(
 
     let mut diffs = Vec::new();
     let mut diff_output = String::new();
+    let budget = DiffBudget::default();
 
     let mut resource_cache = repo.diff_resource_cache_for_tree_diff()?;
 
@@ -992,6 +1035,7 @@ fn fetch_diff_and_stats(
                     diffs: &mut diffs,
                     formatter: SyntaxHighlightedDiffFormatter::new(
                         change.location().to_path().unwrap(),
+                        &budget,
                     ),
                 }
                 .handle(change)
@@ -1006,6 +1050,22 @@ fn fetch_diff_and_stats(
             }
         },
     )?;
+
+    if budget.truncated.get() {
+        diff_output.push_str(
+            "\n<span class=\"diff-file-header\">This diff is too large to show in full.",
+        );
+        // The patch is always from the first parent.
+        if base.is_none() {
+            write!(
+                diff_output,
+                " <a href=\"patch?id={}\">The patch</a> has all of it.",
+                commit.id
+            )
+            .unwrap();
+        }
+        diff_output.push_str("</span>\n");
+    }
 
     let (max_file_name_length, max_change_length, files_changed, insertions, deletions) =
         diffs.iter().fold(
@@ -1219,11 +1279,11 @@ impl<F: DiffFormatter + Callback> DiffBuilder<'_, F> {
                 self.formatter
                     .file_header(self.output, format_args!("+++ {new_path}"));
 
-                let old_source = gix::diff::blob::sources::lines_with_terminator(
-                    simdutf8::basic::from_utf8(prep.old.data.as_slice().unwrap_or_default())?,
+                let old_source = gix::diff::blob::sources::byte_lines_with_terminator(
+                    prep.old.data.as_slice().unwrap_or_default(),
                 );
-                let new_source = gix::diff::blob::sources::lines_with_terminator(
-                    simdutf8::basic::from_utf8(prep.new.data.as_slice().unwrap_or_default())?,
+                let new_source = gix::diff::blob::sources::byte_lines_with_terminator(
+                    prep.new.data.as_slice().unwrap_or_default(),
                 );
                 let input = gix::diff::blob::intern::InternedInput::new(old_source, new_source);
 
@@ -1300,16 +1360,24 @@ impl Callback for PlainDiffFormatter {
 
 struct SyntaxHighlightedDiffFormatter<'a> {
     path: &'a Path,
+    budget: &'a DiffBudget,
 }
 
 impl<'a> SyntaxHighlightedDiffFormatter<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self { path }
+    fn new(path: &'a Path, budget: &'a DiffBudget) -> Self {
+        Self { path, budget }
     }
 
     fn write(&self, output: &mut String, class: &str, data: &str) {
+        if !self.budget.take(data) {
+            return;
+        }
         write!(output, r#"<span class="diff-{class}">"#).unwrap();
-        if let Err(error) = format_file_inner(output, data, FileIdentifier::Path(self.path), false) {
+        if !self.budget.highlight() {
+            v_htmlescape::b_escape(data.as_bytes(), output);
+        } else if let Err(error) =
+            format_file_inner(output, data, FileIdentifier::Path(self.path), false)
+        {
             tracing::warn!(?error, "Syntax highlighting failed for diff line, falling back to plain text");
             v_htmlescape::b_escape(data.as_bytes(), output);
         }
@@ -1322,6 +1390,9 @@ impl DiffFormatter for SyntaxHighlightedDiffFormatter<'_> {
         // The header holds file names, which are anything a commit says:
         // escape them, this is HTML.
         let header = data.to_string();
+        if !self.budget.take(&header) {
+            return;
+        }
         write!(output, r#"<span class="diff-file-header">"#).unwrap();
         write!(output, "{}", v_htmlescape::escape(&header)).unwrap();
         output.push_str("</span>\n");
@@ -1335,6 +1406,9 @@ impl DiffFormatter for SyntaxHighlightedDiffFormatter<'_> {
         _left_content: &[u8],
         _right_content: &[u8],
     ) {
+        if self.budget.truncated.get() {
+            return;
+        }
         let (left, right) = (v_htmlescape::escape(left), v_htmlescape::escape(right));
         write!(output, "Binary files {left} and {right} differ").unwrap();
     }
@@ -1469,5 +1543,66 @@ mod tests {
         assert!(diff_output.contains("diff --git a/README.md b/README.md"));
         assert!(diff_stats.contains("README.md | 0"));
         assert!(diff_stats.contains("1 file changed"));
+    }
+    fn head_diff(repo_dir: &TempRepo, highlight: bool) -> (String, String) {
+        let repo = gix::open(&repo_dir.path).unwrap();
+        let commit = repo.head().unwrap().peel_to_commit_in_place().unwrap();
+        fetch_diff_and_stats(&repo, &commit, None, highlight).unwrap()
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_diffed() {
+        let repo_dir = TempRepo::new();
+        fs::write(repo_dir.path.join("a.txt"), b"same\ncaf\xe9\n").unwrap();
+        git(&repo_dir.path, &["add", "a.txt"]);
+        git(&repo_dir.path, &["commit", "-m", "latin-1"]);
+        // Both lines read "caf\u{FFFD}", but they differ.
+        fs::write(repo_dir.path.join("a.txt"), b"same\ncaf\xe8\n").unwrap();
+        git(&repo_dir.path, &["commit", "-am", "another letter"]);
+
+        let (diff, stats) = head_diff(&repo_dir, false);
+        assert!(diff.contains(" same\n-caf\u{FFFD}\n+caf\u{FFFD}\n"), "{diff}");
+        assert!(stats.contains("1 insertion(+), 1 deletion(-)"), "{stats}");
+        assert!(head_diff(&repo_dir, true).0.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn huge_diffs_are_cut_short_except_in_patches() {
+        let repo_dir = TempRepo::new();
+        let line = "let x = \"<b>\";\n";
+        let text = line.repeat(super::MAX_DISPLAY_BYTES / line.len());
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(repo_dir.path.join(name), &text).unwrap();
+        }
+        git(&repo_dir.path, &["add", "."]);
+        git(&repo_dir.path, &["commit", "-m", "generated"]);
+
+        let (diff, stats) = head_diff(&repo_dir, true);
+        assert!(diff.len() < 8 * super::MAX_DISPLAY_BYTES, "{}", diff.len());
+        assert!(diff.contains("too large to show in full"));
+        assert!(!diff.contains("<b>"));
+        assert_eq!(
+            diff.matches("<span").count(),
+            diff.matches("</span>").count()
+        );
+        // Every file is still listed and counted.
+        assert!(stats.contains("c.rs"));
+        assert!(stats.contains("3 files changed"));
+
+        let (patch, _) = head_diff(&repo_dir, false);
+        assert!(patch.len() > 3 * text.len());
+        assert!(!patch.contains("too large"));
+    }
+
+    #[test]
+    fn small_diffs_are_shown_whole() {
+        let repo_dir = TempRepo::new();
+        fs::write(repo_dir.path.join("a.rs"), "fn main() {}\n").unwrap();
+        git(&repo_dir.path, &["add", "."]);
+        git(&repo_dir.path, &["commit", "-m", "small"]);
+
+        let (diff, _) = head_diff(&repo_dir, true);
+        assert!(!diff.contains("too large"));
+        assert!(diff.contains("highlight"), "{diff}");
     }
 }

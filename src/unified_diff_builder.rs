@@ -1,5 +1,8 @@
 //! Heavily based on [`gix::diff::blob::UnifiedDiffBuilder`] but provides
 //! a callback that can be used for styling the diffs.
+//!
+//! It compares lines as bytes, since a file can be in any encoding, and hands
+//! them to the callback as text, with `\u{FFFD}` for what isn't UTF-8.
 
 use std::{fmt::Write, ops::Range};
 
@@ -37,7 +40,7 @@ where
 {
     before: &'a [Token],
     after: &'a [Token],
-    interner: &'a Interner<&'a str>,
+    interner: &'a Interner<&'a [u8]>,
 
     pos: u32,
     before_hunk_start: u32,
@@ -57,7 +60,7 @@ where
 {
     /// Create a new `UnifiedDiffBuilder` for the given `input`,
     /// that will writes it output to the provided implementation of [`Write`].
-    pub fn with_writer(input: &'a InternedInput<&'a str>, writer: W, callback: C) -> Self {
+    pub fn with_writer(input: &'a InternedInput<&'a [u8]>, writer: W, callback: C) -> Self {
         Self {
             before_hunk_start: 0,
             after_hunk_start: 0,
@@ -81,16 +84,19 @@ where
         let end = (self.pos + 3).min(u32::try_from(self.before.len()).unwrap_or(u32::MAX));
         self.update_pos(end, end);
 
-        writeln!(
-            &mut self.dst,
-            "@@ -{},{} +{},{} @@",
-            self.before_hunk_start + 1,
-            self.before_hunk_len,
-            self.after_hunk_start + 1,
-            self.after_hunk_len,
-        )
-        .unwrap();
-        write!(&mut self.dst, "{}", &self.buffer).unwrap();
+        // Empty when the callback left all of it out (a diff over its limit).
+        if !self.buffer.is_empty() {
+            writeln!(
+                &mut self.dst,
+                "@@ -{},{} +{},{} @@",
+                self.before_hunk_start + 1,
+                self.before_hunk_len,
+                self.after_hunk_start + 1,
+                self.after_hunk_len,
+            )
+            .unwrap();
+            write!(&mut self.dst, "{}", &self.buffer).unwrap();
+        }
         self.buffer.clear();
         self.before_hunk_len = 0;
         self.after_hunk_len = 0;
@@ -99,7 +105,7 @@ where
     fn update_pos(&mut self, print_to: u32, move_to: u32) {
         for token in &self.before[self.pos as usize..print_to as usize] {
             self.callback
-                .context(self.interner[*token], &mut self.buffer);
+                .context(&String::from_utf8_lossy(self.interner[*token]), &mut self.buffer);
         }
         let len = print_to - self.pos;
         self.pos = move_to;
@@ -128,12 +134,12 @@ where
 
         for token in &self.before[before.start as usize..before.end as usize] {
             self.callback
-                .remove(self.interner[*token], &mut self.buffer);
+                .remove(&String::from_utf8_lossy(self.interner[*token]), &mut self.buffer);
         }
 
         for token in &self.after[after.start as usize..after.end as usize] {
             self.callback
-                .addition(self.interner[*token], &mut self.buffer);
+                .addition(&String::from_utf8_lossy(self.interner[*token]), &mut self.buffer);
         }
     }
 
