@@ -1,6 +1,7 @@
 mod about;
 mod commit;
 mod diff;
+mod indexing;
 mod log;
 mod refs;
 mod smart_git;
@@ -28,6 +29,7 @@ use self::{
     about::handle as handle_about,
     commit::handle as handle_commit,
     diff::{handle as handle_diff, handle_plain as handle_patch},
+    indexing::StillIndexing,
     log::handle as handle_log,
     refs::handle as handle_refs,
     smart_git::handle as handle_smart_git,
@@ -36,9 +38,13 @@ use self::{
     tag::handle as handle_tag,
     tree::handle as handle_tree,
 };
-use crate::database::schema::{
-    commit::YokedCommit,
-    tag::{YokedString, YokedTag},
+use crate::{
+    database::schema::{
+        commit::YokedCommit,
+        repository::Repository as DbRepository,
+        tag::{YokedString, YokedTag},
+    },
+    listing::RepositoryListing,
 };
 
 pub const DEFAULT_BRANCHES: [&str; 2] = ["refs/heads/master", "refs/heads/main"];
@@ -83,10 +89,29 @@ pub async fn service(mut request: Request<Body>) -> Response {
         .extensions()
         .get::<Arc<rocksdb::DB>>()
         .expect("db extension missing");
-    if path.as_os_str().is_empty()
-        || !crate::database::schema::repository::Repository::exists(db, &uri).unwrap_or_default()
-    {
+    let listing = request
+        .extensions()
+        .get::<Arc<RepositoryListing>>()
+        .expect("listing missing");
+    if path.as_os_str().is_empty() || !listing.allows(&uri) {
         return RepositoryNotFound.into_response();
+    }
+    if !DbRepository::exists(db, &uri).unwrap_or_default() {
+        // Listed and there, so only new to the index.
+        return if listing.names(&uri) && path.is_dir() {
+            StillIndexing::new(uri).into_response()
+        } else {
+            RepositoryNotFound.into_response()
+        };
+    }
+    // These pages come from the index, and looked like an empty repository's
+    // until it was done. The others read the repository itself.
+    if matches!(
+        action,
+        HandlerAction::Summary | HandlerAction::Refs | HandlerAction::Log | HandlerAction::Tree
+    ) && !DbRepository::indexed(db, &uri).unwrap_or(true)
+    {
+        return StillIndexing::new(uri).into_response();
     }
 
     request.extensions_mut().insert(ChildPath(child_path));

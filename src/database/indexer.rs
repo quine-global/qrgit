@@ -1,8 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fmt::Debug,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -32,6 +31,7 @@ use crate::{
         tag::{Tag, TagTree},
     },
     git::{PathVisitor, PathVisitorHandler},
+    listing::RepositoryListing,
 };
 
 use super::schema::tree::{SortedTree, SortedTreeItem, Tree, TreeItem, TreeItemKind, TreeKey};
@@ -48,7 +48,7 @@ pub struct IndexOptions {
 
 pub fn run(
     scan_path: &Path,
-    repository_list: Option<&Path>,
+    listing: &RepositoryListing,
     db: &Arc<rocksdb::DB>,
     index_status: &IndexStatus,
     options: &IndexOptions,
@@ -58,11 +58,21 @@ pub fn run(
 
     info!("Starting index update");
 
+    // One reading of the list for the whole update. If it can't be read, the
+    // index stays as it is.
+    let Ok(listed) = listing.current() else {
+        return;
+    };
+    let listed = listed.as_deref();
+
     // TODO: Somewhere in here, we need to check repo.objects.store_ref().metrics().unused_slots
     // for each repository, and close / reopen the repo with gixoxide to avoid running out of available
     // slots. See codeberg.org/kallisti5/gitore/issues/22.
 
-    update_repository_metadata(scan_path, repository_list, db, index_status, options);
+    if let Some(listed) = listed {
+        remove_unlisted(listed, db);
+    }
+    update_repository_metadata(scan_path, listed, db, index_status, options);
     update_repository_reflog(scan_path, db.clone(), index_status, options);
     update_repository_tags(scan_path, db.clone(), index_status);
 
@@ -76,16 +86,41 @@ pub fn run(
     info!("Finished index update");
 }
 
-#[instrument(skip(db, index_status, options))]
+/// Takes repositories that aren't on the list (any more) out of the index:
+/// renamed, or made private. The trees they had stay, as other repositories
+/// may share them; the tree page shows a repository only its own.
+#[instrument(skip_all)]
+fn remove_unlisted(listed: &BTreeSet<String>, db: &rocksdb::DB) {
+    let repositories = match Repository::fetch_all(db) {
+        Ok(v) => v,
+        Err(error) => {
+            error!(%error, "Failed to read repository index to remove unlisted repositories");
+            return;
+        }
+    };
+
+    for (path, repository) in repositories {
+        if listed.contains(&path) {
+            continue;
+        }
+
+        warn!("{path} isn't on the repository list, removing from db");
+        if let Err(error) = repository.get().delete(db, &path) {
+            error!(%error, "Failed to remove {path} from the index");
+        }
+    }
+}
+
+#[instrument(skip(listed, db, index_status, options))]
 fn update_repository_metadata(
     scan_path: &Path,
-    repository_list: Option<&Path>,
+    listed: Option<&BTreeSet<String>>,
     db: &rocksdb::DB,
     index_status: &IndexStatus,
     options: &IndexOptions,
 ) {
     let mut discovered = Vec::new();
-    discover_repositories(scan_path, repository_list, &mut discovered);
+    discover_repositories(scan_path, listed, &mut discovered);
     index_status.begin_phase("metadata", discovered.len() as u64);
 
     for repository_path in discovered {
@@ -832,33 +867,11 @@ fn gix_open_options() -> gix::open::Options {
 
 fn discover_repositories(
     current: &Path,
-    repository_list: Option<&Path>,
+    listed: Option<&BTreeSet<String>>,
     discovered_repos: &mut Vec<PathBuf>,
 ) {
-    let dirs = if let Some(repo_list) = repository_list {
-        let repo_list = match std::fs::File::open(repo_list) {
-            Ok(v) => BufReader::new(v).lines(),
-            Err(error) => {
-                error!(%error, "Failed to open repository list file");
-                return;
-            }
-        };
-
-        let mut out = Vec::new();
-
-        for line in repo_list {
-            let line = match line {
-                Ok(v) => v,
-                Err(error) => {
-                    error!(%error, "Failed to read repository list file");
-                    return;
-                }
-            };
-
-            out.push(current.join(line));
-        }
-
-        Either::Left(out.into_iter())
+    let dirs = if let Some(listed) = listed {
+        Either::Left(listed.iter().map(|path| current.join(path)))
     } else {
         let current = match std::fs::read_dir(current) {
             Ok(v) => v,
@@ -879,7 +892,7 @@ fn discover_repositories(
     for dir in dirs {
         match gix::open_opts(&dir, gix_open_options()) {
             Ok(_) => discovered_repos.push(dir),
-            Err(gix::open::Error::NotARepository { .. }) if repository_list.is_none() => {
+            Err(gix::open::Error::NotARepository { .. }) if listed.is_none() => {
                 discover_repositories(&dir, None, discovered_repos);
             }
 

@@ -9,7 +9,10 @@ use yoke::{Yoke, Yokeable};
 use crate::database::schema::{
     Yoked,
     commit::CommitTree,
-    prefixes::{COMMIT_FAMILY, REFERENCE_FAMILY, REPOSITORY_FAMILY, TAG_FAMILY, prefix_delete_range_end},
+    prefixes::{
+        COMMIT_COUNT_FAMILY, COMMIT_FAMILY, REFERENCE_FAMILY, REPOSITORY_FAMILY, TAG_FAMILY,
+        prefix_delete_range_end,
+    },
     tag::TagTree,
 };
 
@@ -34,6 +37,14 @@ pub struct Repository {
     pub exported: bool,
 }
 
+/// Where a repository's entries have keys that start with its ID.
+const PREFIXED_FAMILIES: [&str; 4] = [
+    COMMIT_FAMILY,
+    COMMIT_COUNT_FAMILY,
+    TAG_FAMILY,
+    REFERENCE_FAMILY,
+];
+
 pub type YokedRepository = Yoked<&'static <Repository as Archive>::Archived>;
 
 impl Repository {
@@ -44,6 +55,16 @@ impl Repository {
         let path = path.as_ref().to_str().context("invalid path")?;
 
         Ok(database.get_pinned_cf(cf, path)?.is_some())
+    }
+
+    /// Whether the indexer has been through the repository: it writes the
+    /// branches last.
+    pub fn indexed<P: AsRef<Path>>(database: &rocksdb::DB, path: P) -> Result<bool> {
+        let Some(repository) = Self::open(database, path)? else {
+            return Ok(false);
+        };
+
+        Ok(repository.get().heads(database)?.is_some())
     }
 
     pub fn fetch_all(database: &rocksdb::DB) -> Result<BTreeMap<String, YokedRepository>> {
@@ -105,17 +126,12 @@ impl ArchivedRepository {
             return delete_by_iteration(self, database, path);
         };
 
-        // delete commits
-        let commit_cf = database
-            .cf_handle(COMMIT_FAMILY)
-            .context("commit column family missing")?;
-        database.delete_range_cf(commit_cf, start_id.as_ref(), end_id.as_ref())?;
-
-        // delete tags
-        let tag_cf = database
-            .cf_handle(TAG_FAMILY)
-            .context("tag column family missing")?;
-        database.delete_range_cf(tag_cf, start_id.as_ref(), end_id.as_ref())?;
+        for family in PREFIXED_FAMILIES {
+            let cf = database
+                .cf_handle(family)
+                .with_context(|| format!("{family} column family missing"))?;
+            database.delete_range_cf(cf, start_id.as_ref(), end_id.as_ref())?;
+        }
 
         // delete self
         let repo_cf = database
@@ -199,30 +215,19 @@ fn delete_by_iteration<P: AsRef<Path>>(
 
     let start_id = repository.id.0.to_native().to_be_bytes();
 
-    let commit_cf = database
-        .cf_handle(COMMIT_FAMILY)
-        .context("commit column family missing")?;
-    let commit_keys: Vec<Box<[u8]>> = database
-        .iterator_cf(commit_cf, IteratorMode::From(&start_id, rocksdb::Direction::Forward))
-        .filter_map(Result::ok)
-        .take_while(|(key, _)| key.starts_with(&start_id))
-        .map(|(key, _)| key)
-        .collect();
-    for key in commit_keys {
-        database.delete_cf(commit_cf, &key)?;
-    }
-
-    let tag_cf = database
-        .cf_handle(TAG_FAMILY)
-        .context("tag column family missing")?;
-    let tag_keys: Vec<Box<[u8]>> = database
-        .iterator_cf(tag_cf, IteratorMode::From(&start_id, rocksdb::Direction::Forward))
-        .filter_map(Result::ok)
-        .take_while(|(key, _)| key.starts_with(&start_id))
-        .map(|(key, _)| key)
-        .collect();
-    for key in tag_keys {
-        database.delete_cf(tag_cf, &key)?;
+    for family in PREFIXED_FAMILIES {
+        let cf = database
+            .cf_handle(family)
+            .with_context(|| format!("{family} column family missing"))?;
+        let keys: Vec<Box<[u8]>> = database
+            .iterator_cf(cf, IteratorMode::From(&start_id, rocksdb::Direction::Forward))
+            .filter_map(Result::ok)
+            .take_while(|(key, _)| key.starts_with(&start_id))
+            .map(|(key, _)| key)
+            .collect();
+        for key in keys {
+            database.delete_cf(cf, &key)?;
+        }
     }
 
     let repo_cf = database

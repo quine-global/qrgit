@@ -1,4 +1,4 @@
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, path::Path, sync::Arc};
 
 use anyhow::Context;
 use askama::Template;
@@ -12,6 +12,7 @@ use super::filters;
 use crate::{
     database::schema::repository::{Repository, YokedRepository},
     into_response,
+    listing::RepositoryListing,
 };
 
 #[derive(Template)]
@@ -38,10 +39,12 @@ where
 
 pub async fn handle(
     Extension(db): Extension<Arc<rocksdb::DB>>,
+    Extension(listing): Extension<Arc<RepositoryListing>>,
 ) -> Result<Response, super::repo::Error> {
-    let fetched = tokio::task::spawn_blocking(move || Repository::fetch_all(&db))
+    let mut fetched = tokio::task::spawn_blocking(move || Repository::fetch_all(&db))
         .await
         .context("Failed to join Tokio task")??;
+    fetched.retain(|path, _| listing.allows(Path::new(path)));
 
     // rocksdb returned the keys already ordered for us so group_by is a nice
     // operation we can use here to avoid writing into a map to group. though,

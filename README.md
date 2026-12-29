@@ -126,7 +126,7 @@ It listens on `[::1]:8080` unless told otherwise.
 | `--scan-path` | `SCAN_PATH` | Where the repositories are |
 | `--db-store` | `DB_STORE` | Where to keep the index. It's rebuilt if it's lost |
 | `--bind-address` | `BIND_ADDRESS` | Address and port (default `[::1]:8080`) |
-| `--repository-list` | `REPOSITORY_LIST` | A file naming the only repositories to show, one per line, relative to the scan path |
+| `--repository-list` | `REPOSITORY_LIST` | A file naming the only repositories to show, one per line, relative to the scan path. A repository taken off it is gone at once, and leaves the index at the next refresh; replace the file in one go (write another, rename it) |
 | `--scan-exclude` | | Leave out repositories matching this pattern; repeatable |
 | `--max-commits-per-ref` | `MAX_COMMITS_PER_REF` | Index only each branch's and tag's newest commits (default: all) |
 | `--refresh-interval` | `REFRESH_INTERVAL` | How often to look for changes, or `never` (default 5 minutes) |

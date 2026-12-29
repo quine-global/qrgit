@@ -131,6 +131,7 @@ pub async fn handle(
     Query(query): Query<UriQuery>,
 ) -> Result<impl IntoResponse> {
     let db = db_orig.clone();
+    let git_path = repository_path.clone();
     let (query, repo, tree_id) = tokio::task::spawn_blocking(move || {
         let tree_id = if let Some(id) = query.id.as_deref() {
             let oid = ObjectId::from_hex(id.as_bytes())
@@ -139,8 +140,14 @@ pub async fn handle(
                 matches!(oid.kind(), gix::hash::Kind::Sha1),
                 "SHA-256 object IDs are not yet supported"
             );
+            // The index has every repository's trees in one place, also those
+            // of repositories it no longer shows.
+            let ours = gix::open_opts(git_path, gix::open::Options::isolated())
+                .context("Failed to open repository")?
+                .has_object(oid);
             let tree_id = Tree::find(&db, oid)
                 .context("Failed to lookup tree")?
+                .filter(|_| ours)
                 .ok_or_else(|| NotFound("Couldn't find tree with given id".into()))?;
             Some(tree_id)
         } else {

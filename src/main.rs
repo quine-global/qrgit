@@ -48,6 +48,7 @@ use crate::{
     },
     git::Git,
     layers::logger::LoggingMiddleware,
+    listing::RepositoryListing,
     syntax_highlight::prime_highlighters,
     theme::Theme,
 };
@@ -55,6 +56,7 @@ use crate::{
 mod database;
 mod git;
 mod layers;
+mod listing;
 mod methods;
 mod syntax_highlight;
 mod theme;
@@ -218,7 +220,8 @@ pub struct Args {
     #[clap(short, long, env = "DB_STORE", value_parser)]
     db_store: PathBuf,
     /// Optional path (relative to cwd) to a plain text file containing a list of repositories relative to the `scan_path`
-    /// that are allowed to be exposed by qrgit.
+    /// that are allowed to be exposed by qrgit. Read again when it changes: replace it in one go (write
+    /// another file and rename it), as a repository that isn't on it loses its index.
     #[clap(long, env = "REPOSITORY_LIST")]
     repository_list: Option<PathBuf>,
     /// Configures the metadata refresh interval (eg. "never" or "60s")
@@ -291,6 +294,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let db = open_db(&args)?;
     let index_status = Arc::new(IndexStatus::default());
+    let listing = Arc::new(RepositoryListing::new(args.repository_list.clone()));
 
     let index_options = {
         let mut scan_exclude = globset::GlobSetBuilder::new();
@@ -311,7 +315,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let indexer_wakeup_task = run_indexer(
         db.clone(),
         args.scan_path.clone(),
-        args.repository_list.clone(),
+        listing.clone(),
         args.refresh_interval,
         index_status.clone(),
         index_options,
@@ -406,6 +410,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .layer(Extension(index_status))
         .layer(Extension(Arc::new(Git::new())))
         .layer(Extension(db))
+        .layer(Extension(listing))
         .layer(Extension(Arc::new(args.scan_path)))
         .layer(CorsLayer::new());
 
@@ -487,7 +492,7 @@ fn open_db(args: &Args) -> Result<Arc<rocksdb::DB>, anyhow::Error> {
 async fn run_indexer(
     db: Arc<rocksdb::DB>,
     scan_path: PathBuf,
-    repository_list: Option<PathBuf>,
+    listing: Arc<RepositoryListing>,
     refresh_interval: RefreshInterval,
     index_status: Arc<IndexStatus>,
     index_options: crate::database::indexer::IndexOptions,
@@ -510,7 +515,7 @@ async fn run_indexer(
                 let _guard = IndexGuard(&index_status);
                 crate::database::indexer::run(
                     &scan_path,
-                    repository_list.as_deref(),
+                    &listing,
                     &db,
                     &index_status,
                     &index_options,
