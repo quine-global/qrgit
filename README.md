@@ -20,6 +20,8 @@ turned out to need.
 | Huge files and diffs | highlighted and shown whole | capped, with a link to the raw file or patch |
 | Index after a crash | can lose recent writes | goes through a write-ahead log |
 | Very long histories | always indexed in full | can be capped per branch and tag |
+| A repository taken off the list | shown until the index is deleted | gone at once |
+| A repository not indexed yet | looks empty | says so, with a 503 |
 | A page that doesn't exist | often a 500 | a 404 |
 | Container image | built with Nix | plain Dockerfile on Debian |
 | License | WTFPL | MIT |
@@ -43,8 +45,14 @@ came from running it there:
   `--max-commits-per-ref` caps how much history is indexed. An LLVM mirror
   (610,000 commits, 1,543 branches and tags) had reached 14 GB of memory, and
   a 35 GB index before it was finished.
-- **Honest errors.** A missing file, branch or commit is a 404, so a 500 means
-  a real fault.
+- **A repository list that's followed.** Every request checks
+  `--repository-list`, so a repository that's made private or renamed is gone
+  at once, and the next refresh takes only that one out of the index. We used
+  to delete the whole index instead, and every repository looked empty for the
+  14 minutes it took to rebuild.
+- **Honest errors.** A missing file, branch or commit is a 404, and a
+  repository that's still being indexed a 503 that says so, so a 500 means a
+  real fault.
 - **Escaped file names** in commit and diff pages, so a file's name can't run
   a script in the reader's browser.
 - **Fewer panics,** mostly gitore's work: mode-only changes, failed syntax
