@@ -185,8 +185,7 @@ impl OpenRepository {
                     .peel_to_tree()
                     .context("Couldn't find tree for reference")?
             } else {
-                repo.find_reference("HEAD")
-                    .context("Failed to find HEAD")?
+                find_head(&repo)?
                     .peel_to_tree()
                     .context("Couldn't find HEAD for reference")?
             };
@@ -295,10 +294,9 @@ impl OpenRepository {
                     let repo = self.repo.to_thread_local();
 
                     let mut head = if let Some(reference) = &self.branch {
-                        repo.find_reference(reference.as_ref())?
+                        find_ref(&repo, reference)?
                     } else {
-                        repo.find_reference("HEAD")
-                            .context("Couldn't find HEAD of repository")?
+                        find_head(&repo)?
                     };
 
                     let commit = head.peel_to_commit().context(
@@ -372,8 +370,7 @@ impl OpenRepository {
             let mut head = if let Some(reference) = &self.branch {
                 find_ref(&repo, reference)?
             } else {
-                repo.find_reference("HEAD")
-                    .context("Couldn't find HEAD of repository")?
+                find_head(&repo)?
             };
 
             let commit = head
@@ -405,24 +402,20 @@ impl OpenRepository {
         commit: Option<&str>,
     ) -> Result<(), anyhow::Error> {
         let commit = commit
-            .map(ObjectId::from_str)
-            .transpose()
-            .context("failed to build oid")?;
+            .map(|id| {
+                ObjectId::from_str(id).map_err(|_| NotFound(format!("'{id}' isn't a commit hash")))
+            })
+            .transpose()?;
 
         tokio::task::spawn_blocking(move || {
             let repo = self.repo.to_thread_local();
 
             let tree = if let Some(commit) = commit {
-                repo.try_find_object(commit)?
-                    .ok_or_else(|| NotFound(format!("Couldn't find commit '{commit}'")))?
-                    .try_into_commit()?
-                    .tree()?
+                find_commit(&repo, commit)?.tree()?
             } else if let Some(reference) = &self.branch {
                 find_ref(&repo, reference)?.peel_to_tree()?
             } else {
-                repo.find_reference("HEAD")
-                    .context("Couldn't find HEAD of repository")?
-                    .peel_to_tree()?
+                find_head(&repo)?.peel_to_tree()?
             };
 
             // tell the web server it can send response headers to the requester
@@ -496,8 +489,8 @@ impl OpenRepository {
                 tokio::task::spawn_blocking(move || {
                     let repo = self.repo.to_thread_local();
 
-                    let commit = repo.find_commit(commit)?;
-                    let base = base.map(|base| repo.find_commit(base)).transpose()?;
+                    let commit = find_commit(&repo, commit)?;
+                    let base = base.map(|base| find_commit(&repo, base)).transpose()?;
 
                     let (diff_output, diff_stats) =
                         fetch_diff_and_stats(&repo, &commit, base.as_ref(), highlighted)?;
@@ -547,7 +540,8 @@ fn resolve_commit_id(
     is_full_hash: bool,
 ) -> Result<ObjectId> {
     if is_full_hash {
-        return ObjectId::from_str(commit).context("Invalid commit hash");
+        return ObjectId::from_str(commit)
+            .map_err(|_| NotFound(format!("'{commit}' isn't a commit hash")).into());
     }
 
     // A branch or tag name (main, v1.0, tags/v1.0), peeled to its commit;
@@ -595,6 +589,39 @@ fn find_ref<'r>(repo: &'r gix::Repository, name: &str) -> Result<gix::Reference<
     Ok(repo.try_find_reference(partial)?.ok_or_else(not_found)?)
 }
 
+/// HEAD; `NotFound` in a repository that has no commits yet.
+fn find_head(repo: &gix::Repository) -> Result<gix::Reference<'_>> {
+    if repo
+        .head()
+        .context("Couldn't find HEAD of repository")?
+        .is_unborn()
+    {
+        return Err(NotFound("This repository has no commits on its default branch".into()).into());
+    }
+
+    repo.find_reference("HEAD")
+        .context("Couldn't find HEAD of repository")
+}
+
+/// The commit with this hash (or that the tag with this hash is of);
+/// `NotFound` if there's none, or if it's something else's.
+fn find_commit(repo: &gix::Repository, id: ObjectId) -> Result<gix::Commit<'_>> {
+    let object = repo
+        .try_find_object(id)?
+        .ok_or_else(|| NotFound(format!("Couldn't find commit '{id}'")))?;
+    let object = if object.kind == Kind::Tag {
+        object.peel_tags_to_end()?
+    } else {
+        object
+    };
+
+    if object.kind != Kind::Commit {
+        return Err(NotFound(format!("'{id}' isn't a commit")).into());
+    }
+
+    Ok(object.try_into_commit()?)
+}
+
 fn take_oid(v: ObjectId) -> Result<[u8; 20]> {
     v.as_slice()
         .try_into()
@@ -627,17 +654,32 @@ impl PathVisitorHandler for ArchivalVisitor<'_> {
 
         let blob = object.into_blob();
 
+        // `append_data` and `append_link` write paths too long for the header
+        // (100 bytes) as GNU long names.
+        let path = path.to_path_lossy();
         let mut header = tar::Header::new_gnu();
-        if let Err(error) = header.set_path(path.to_path_lossy()) {
-            warn!(%error, "Attempted to write invalid path to archive");
-            return Action::Continue;
-        }
-        header.set_size(blob.data.len() as u64);
-        #[allow(clippy::cast_sign_loss)]
-        header.set_mode(entry.mode().value().into());
-        header.set_cksum();
+        let result = if entry.mode().is_link() {
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            header.set_size(0);
+            self.archive
+                .append_link(&mut header, path, blob.data.to_path_lossy())
+        } else {
+            // Unset, it's the pre-POSIX type, where a name ending in "/" (as
+            // a long path cut to 100 bytes can) means a directory.
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(if entry.mode().is_executable() {
+                0o755
+            } else {
+                0o644
+            });
+            header.set_size(blob.data.len() as u64);
+            self.archive
+                .append_data(&mut header, path, blob.data.as_slice())
+        };
 
-        if let Err(error) = self.archive.append(&header, blob.data.as_slice()) {
+        // Better a download that fails than one with files missing.
+        if let Err(error) = result {
             warn!(%error, "Failed to append to archive");
             return Action::Cancel;
         }
@@ -1445,13 +1487,19 @@ pub fn url_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fetch_diff_and_stats, lightweight_tag_object_data};
-    use gix::{bstr::ByteSlice, object::Kind, objs::TagRef};
+    use super::{
+        ArchivalVisitor, NotFound, PathVisitor, fetch_diff_and_stats, lightweight_tag_object_data,
+    };
+    use bytes::{BufMut, BytesMut};
+    use flate2::write::GzEncoder;
+    use gix::{ObjectId, bstr::ByteSlice, object::Kind, objs::TagRef};
     use std::{
         fs,
         path::{Path, PathBuf},
         process::Command,
+        str::FromStr,
     };
+    use tar::Builder;
     use uuid::Uuid;
 
     struct TempRepo {
@@ -1604,5 +1652,86 @@ mod tests {
         let (diff, _) = head_diff(&repo_dir, true);
         assert!(!diff.contains("too large"));
         assert!(diff.contains("highlight"), "{diff}");
+    }
+    #[test]
+    fn archives_have_long_paths_and_links() {
+        let repo_dir = TempRepo::new();
+        let long_dir = "a-directory-with-quite-a-long-name/".repeat(4);
+        let long_name = format!("{}.txt", "x".repeat(150));
+        fs::create_dir_all(repo_dir.path.join(&long_dir)).unwrap();
+        fs::write(repo_dir.path.join(&long_dir).join("deep.txt"), "deep\n").unwrap();
+        fs::write(repo_dir.path.join(&long_name), "long\n").unwrap();
+        fs::write(repo_dir.path.join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("README.md", repo_dir.path.join("link")).unwrap();
+        git(&repo_dir.path, &["add", "."]);
+        git(&repo_dir.path, &["update-index", "--chmod=+x", "run.sh"]);
+        git(&repo_dir.path, &["commit", "-m", "files"]);
+
+        let repo = gix::open(&repo_dir.path).unwrap();
+        let tree = super::find_head(&repo).unwrap().peel_to_tree().unwrap();
+        let (res, _recv) = tokio::sync::mpsc::channel(1);
+        let mut visitor = PathVisitor::new(ArchivalVisitor {
+            repository: &repo,
+            res,
+            archive: Builder::new(GzEncoder::new(
+                BytesMut::new().writer(),
+                flate2::Compression::fast(),
+            )),
+        });
+        tree.traverse().breadthfirst(&mut visitor).unwrap();
+        let archive = visitor.into_inner().archive;
+        let bytes = archive.into_inner().unwrap().finish().unwrap().into_inner();
+
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let mut entries = std::collections::BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert!(matches!(
+                entry.header().as_bytes()[156],
+                b'0' | b'2' // a file, a link
+            ));
+            entries.insert(
+                entry.path().unwrap().to_string_lossy().into_owned(),
+                (
+                    entry.header().mode().unwrap(),
+                    entry
+                        .link_name()
+                        .unwrap()
+                        .map(|v| v.to_string_lossy().into_owned()),
+                ),
+            );
+        }
+
+        assert_eq!(entries.len(), 5, "{entries:?}");
+        assert_eq!(entries[&format!("{long_dir}deep.txt")], (0o644, None));
+        assert_eq!(entries[&long_name], (0o644, None));
+        assert_eq!(entries["run.sh"], (0o755, None));
+        assert_eq!(entries["link"], (0o777, Some("README.md".into())));
+    }
+
+    #[test]
+    fn what_is_not_there_is_not_found() {
+        let not_found = |error: anyhow::Error| error.downcast_ref::<NotFound>().is_some();
+
+        let empty = TempRepo::new();
+        git(&empty.path, &["symbolic-ref", "HEAD", "refs/heads/none"]);
+        let repo = gix::open(&empty.path).unwrap();
+        assert!(not_found(super::find_head(&repo).unwrap_err()));
+
+        let repo_dir = TempRepo::new();
+        git(&repo_dir.path, &["tag", "-a", "ann", "-m", "annotated"]);
+        let repo = gix::open(&repo_dir.path).unwrap();
+        let commit = super::find_head(&repo).unwrap().peel_to_commit().unwrap();
+
+        let tree = commit.tree_id().unwrap().detach();
+        assert!(not_found(super::find_commit(&repo, tree).unwrap_err()));
+        let missing = ObjectId::from_str(&"1".repeat(40)).unwrap();
+        assert!(not_found(super::find_commit(&repo, missing).unwrap_err()));
+        assert!(not_found(
+            super::resolve_commit_id(&repo, &"z".repeat(40), true).unwrap_err()
+        ));
+
+        let tag = super::find_ref(&repo, "refs/tags/ann").unwrap().id().detach();
+        assert_eq!(super::find_commit(&repo, tag).unwrap().id, commit.id);
     }
 }
