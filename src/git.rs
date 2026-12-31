@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use axum::response::IntoResponse;
 use bytes::{BufMut, Bytes, BytesMut, buf::Writer};
-use comrak::{ComrakPlugins, Options};
+use comrak::{Options, options::Plugins};
 use flate2::write::GzEncoder;
 use gix::{
     ObjectId, ThreadSafeRepository,
@@ -769,7 +769,7 @@ impl<T: PathVisitorHandler> gix::traverse::tree::Visit for PathVisitor<T> {
 }
 
 fn parse_and_transform_markdown(s: &str) -> String {
-    let mut plugins = ComrakPlugins::default();
+    let mut plugins = Plugins::default();
 
     plugins.render.codefence_syntax_highlighter = Some(&ComrakHighlightAdapter);
 
