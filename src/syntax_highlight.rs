@@ -1,8 +1,8 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::HashMap,
     fmt::Write as FmtWrite,
-    io::{ErrorKind, Write as IoWrite},
     path::Path,
     sync::LazyLock,
 };
@@ -131,28 +131,31 @@ pub struct ComrakHighlightAdapter;
 impl SyntaxHighlighterAdapter for ComrakHighlightAdapter {
     fn write_highlighted(
         &self,
-        output: &mut dyn IoWrite,
+        output: &mut dyn FmtWrite,
         lang: Option<&str>,
         code: &str,
-    ) -> std::io::Result<()> {
+    ) -> std::fmt::Result {
         let out = format_file(code, FileIdentifier::Token(lang.unwrap_or_default()))
-            .map_err(|e| std::io::Error::new(ErrorKind::Other, e))?;
-        output.write_all(out.as_bytes())
+            .map_err(|e| {
+                error!("Failed to highlight a code block: {e:?}");
+                std::fmt::Error
+            })?;
+        output.write_str(&out)
     }
 
     fn write_pre_tag(
         &self,
-        output: &mut dyn IoWrite,
-        _attributes: HashMap<String, String>,
-    ) -> std::io::Result<()> {
+        output: &mut dyn FmtWrite,
+        _attributes: HashMap<&'static str, Cow<'_, str>>,
+    ) -> std::fmt::Result {
         write!(output, "<pre>")
     }
 
     fn write_code_tag(
         &self,
-        _output: &mut dyn IoWrite,
-        _attributes: HashMap<String, String>,
-    ) -> std::io::Result<()> {
+        _output: &mut dyn FmtWrite,
+        _attributes: HashMap<&'static str, Cow<'_, str>>,
+    ) -> std::fmt::Result {
         Ok(())
     }
 }
