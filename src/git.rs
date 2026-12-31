@@ -7,7 +7,7 @@ use gix::{
     ObjectId, ThreadSafeRepository,
     actor::SignatureRef,
     bstr::{BStr, BString, ByteSlice, ByteVec},
-    diff::blob::{Sink, platform::prepare_diff::Operation},
+    diff::blob::platform::prepare_diff::Operation,
     object::Kind,
     objs::{CommitRef, TagRef, tree::EntryRef},
     prelude::TreeEntryRefExt,
@@ -24,6 +24,7 @@ use std::{
     fmt::{self, Arguments, Write},
     io::ErrorKind,
     iter::Copied,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -258,7 +259,7 @@ impl OpenRepository {
             };
 
             Yoke::try_attach_to_cart(tag, move |tag| {
-                let tag = TagRef::from_bytes(tag)?;
+                let tag = TagRef::from_bytes(tag, gix::hash::Kind::Sha1)?;
 
                 let tagged_object = match tag.target_kind {
                     Kind::Commit => Some(TaggedObject::Commit(tag.target)),
@@ -268,7 +269,7 @@ impl OpenRepository {
 
                 Ok::<_, anyhow::Error>(DetailedTag {
                     name: tag_name,
-                    tagger: tag.tagger.map(TryInto::try_into).transpose()?,
+                    tagger: tag.tagger()?.map(TryInto::try_into).transpose()?,
                     tagged_object,
                     message: tag.message,
                 })
@@ -381,7 +382,7 @@ impl OpenRepository {
 
             let oid = take_oid(commit.id)?;
             let inner = Yoke::try_attach_to_cart(commit.detach().data, |commit| {
-                CommitInner::new(CommitRef::from_bytes(commit)?, oid)
+                CommitInner::new(CommitRef::from_bytes(commit, gix::hash::Kind::Sha1)?, oid)
             })?;
 
             Ok(Commit {
@@ -498,7 +499,7 @@ impl OpenRepository {
                     let oid = take_oid(commit.id)?;
 
                     let inner = Yoke::try_attach_to_cart(commit.detach().data, |commit| {
-                        CommitInner::new(CommitRef::from_bytes(commit)?, oid)
+                        CommitInner::new(CommitRef::from_bytes(commit, gix::hash::Kind::Sha1)?, oid)
                     })?;
 
                     Ok(Arc::new(Commit {
@@ -645,11 +646,11 @@ impl PathVisitorHandler for ArchivalVisitor<'_> {
         let entry = entry.attach(self.repository);
 
         let Ok(object) = entry.object() else {
-            return Action::Continue;
+            return ControlFlow::Continue(true);
         };
 
         if object.kind != Kind::Blob {
-            return Action::Continue;
+            return ControlFlow::Continue(true);
         }
 
         let blob = object.into_blob();
@@ -681,18 +682,18 @@ impl PathVisitorHandler for ArchivalVisitor<'_> {
         // Better a download that fails than one with files missing.
         if let Err(error) = result {
             warn!(%error, "Failed to append to archive");
-            return Action::Cancel;
+            return ControlFlow::Break(());
         }
 
         if self.archive.get_ref().get_ref().get_ref().len() >= BUFFER_CAP {
             let b = self.archive.get_mut().get_mut().get_mut().split().freeze();
 
             if self.res.blocking_send(Ok(b)).is_err() {
-                return Action::Cancel;
+                return ControlFlow::Break(());
             }
         }
 
-        Action::Continue
+        ControlFlow::Continue(true)
     }
 }
 
@@ -936,8 +937,8 @@ impl<'a> CommitInner<'a> {
     pub fn new(commit: gix::worktree::object::CommitRef<'a>, oid: [u8; 20]) -> Result<Self> {
         let message = commit.message();
         Ok(CommitInner {
-            author: CommitUser::try_from(commit.author)?,
-            committer: CommitUser::try_from(commit.committer)?,
+            author: CommitUser::try_from(commit.author()?)?,
+            committer: CommitUser::try_from(commit.committer()?)?,
             oid,
             tree: commit.tree,
             parents: commit.parents.into_inner().map_or_else(
@@ -1236,7 +1237,7 @@ impl<F: DiffFormatter + Callback> DiffBuilder<'_, F> {
         change: gix::object::tree::diff::Change<'_, '_, '_>,
     ) -> Result<gix::object::tree::diff::Action> {
         if !change.entry_mode().is_blob_or_symlink() {
-            return Ok(gix::object::tree::diff::Action::Continue);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let mut diff = FileDiff {
@@ -1321,23 +1322,21 @@ impl<F: DiffFormatter + Callback> DiffBuilder<'_, F> {
                 self.formatter
                     .file_header(self.output, format_args!("+++ {new_path}"));
 
-                let old_source = gix::diff::blob::sources::byte_lines_with_terminator(
+                let old_source = gix::diff::blob::sources::byte_lines(
                     prep.old.data.as_slice().unwrap_or_default(),
                 );
-                let new_source = gix::diff::blob::sources::byte_lines_with_terminator(
+                let new_source = gix::diff::blob::sources::byte_lines(
                     prep.new.data.as_slice().unwrap_or_default(),
                 );
-                let input = gix::diff::blob::intern::InternedInput::new(old_source, new_source);
+                let input = gix::diff::blob::InternedInput::new(old_source, new_source);
 
-                let output = gix::diff::blob::diff(
-                    algorithm,
-                    &input,
-                    UnifiedDiffBuilder::with_writer(&input, &mut *self.output, &mut self.formatter)
-                        .with_counter(),
-                );
+                let changes =
+                    gix::diff::blob::diff_with_slider_heuristics(algorithm, &input);
+                UnifiedDiffBuilder::with_writer(&input, &mut *self.output, &mut self.formatter)
+                    .write(&changes);
 
-                diff.deletions += output.removals as usize;
-                diff.insertions += output.insertions as usize;
+                diff.deletions += changes.count_removals() as usize;
+                diff.insertions += changes.count_additions() as usize;
             }
             Operation::ExternalCommand { .. } => {}
             Operation::SourceOrDestinationIsBinary => {
@@ -1362,7 +1361,7 @@ impl<F: DiffFormatter + Callback> DiffBuilder<'_, F> {
         self.diffs.push(diff);
 
         self.resource_cache.clear_resource_cache_keep_allocation();
-        Ok(gix::object::tree::diff::Action::Continue)
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -1547,7 +1546,7 @@ mod tests {
 
         let repo = gix::open(&repo_dir.path).unwrap();
         let bytes = lightweight_tag_object_data(&repo, "refs/tags/lw", "lw").unwrap();
-        let tag = TagRef::from_bytes(&bytes).unwrap();
+        let tag = TagRef::from_bytes(&bytes, gix::hash::Kind::Sha1).unwrap();
 
         assert_eq!(tag.target_kind, Kind::Commit);
         assert_eq!(

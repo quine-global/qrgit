@@ -411,8 +411,8 @@ fn branch_index_update(
             let commit = rev.object()?;
             let oid = commit.id;
             let commit = commit.decode()?;
-            let author = commit.author();
-            let committer = commit.committer();
+            let author = commit.author()?;
+            let committer = commit.committer()?;
 
             let tree = git_repository.find_tree(commit.tree())?;
             let tree_id = index_tree(
@@ -530,7 +530,7 @@ impl PathVisitorHandler for TreeHasherVisitor<'_> {
     ) -> gix::traverse::tree::visit::Action {
         self.hasher.update(path);
         self.hasher.update(&entry.mode.value().to_ne_bytes());
-        gix::traverse::tree::visit::Action::Continue
+        std::ops::ControlFlow::Continue(true)
     }
 }
 
@@ -557,7 +557,7 @@ impl PathVisitorHandler for TreeItemIndexerVisitor<'_> {
                     .get(&path.to_path_lossy().into_owned())
                     .cloned()
                 else {
-                    return gix::traverse::tree::visit::Action::Continue;
+                    return std::ops::ControlFlow::Continue(true);
                 };
 
                 if matches!(url.scheme, Scheme::Git | Scheme::Ssh) {
@@ -569,7 +569,7 @@ impl PathVisitorHandler for TreeItemIndexerVisitor<'_> {
                         url: url.to_string(),
                         oid,
                     }),
-                    Err(_) => return gix::traverse::tree::visit::Action::Continue,
+                    Err(_) => return std::ops::ControlFlow::Continue(true),
                 }
             }
             EntryKind::Tree => TreeItemKind::Tree,
@@ -609,7 +609,7 @@ impl PathVisitorHandler for TreeItemIndexerVisitor<'_> {
         )
         .expect("failed to insert TreeItem");
 
-        gix::traverse::tree::visit::Action::Continue
+        std::ops::ControlFlow::Continue(true)
     }
 }
 
