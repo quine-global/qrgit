@@ -1,4 +1,4 @@
-//! Heavily based on [`gix::diff::blob::UnifiedDiffBuilder`] but provides
+//! Heavily based on imara-diff 0.1's `UnifiedDiffBuilder` but provides
 //! a callback that can be used for styling the diffs.
 //!
 //! It compares lines as bytes, since a file can be in any encoding, and hands
@@ -6,10 +6,7 @@
 
 use std::{fmt::Write, ops::Range};
 
-use gix::diff::blob::{
-    Sink,
-    intern::{InternedInput, Interner, Token},
-};
+use gix::diff::blob::{Diff, InternedInput, Interner, Token};
 
 pub(crate) trait Callback {
     fn addition(&mut self, data: &str, dst: &mut String);
@@ -31,7 +28,7 @@ impl<C: Callback> Callback for &mut C {
     }
 }
 
-/// A [`Sink`] that creates a textual diff
+/// Creates a textual diff from a computed [`Diff`],
 /// in the format typically output by git or gnu-diff if the `-u` option is used
 pub struct UnifiedDiffBuilder<'a, C, W>
 where
@@ -114,12 +111,19 @@ where
     }
 }
 
-impl<C, W> Sink for UnifiedDiffBuilder<'_, C, W>
+impl<C, W> UnifiedDiffBuilder<'_, C, W>
 where
     C: Callback,
     W: Write,
 {
-    type Out = W;
+    /// Writes every hunk of `diff`, which must be of this builder's input.
+    pub fn write(mut self, diff: &Diff) -> W {
+        for hunk in diff.hunks() {
+            self.process_change(hunk.before, hunk.after);
+        }
+        self.flush();
+        self.dst
+    }
 
     fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
         if before.start - self.pos > 6 {
@@ -141,10 +145,5 @@ where
             self.callback
                 .addition(&String::from_utf8_lossy(self.interner[*token]), &mut self.buffer);
         }
-    }
-
-    fn finish(mut self) -> Self::Out {
-        self.flush();
-        self.dst
     }
 }
