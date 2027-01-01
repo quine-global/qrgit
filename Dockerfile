@@ -1,6 +1,6 @@
 ### Compile Stage
 
-FROM docker.io/rust:1.100 AS builder
+FROM docker.io/rust:1.101 AS builder
 WORKDIR /usr/src/qrgit
 COPY . .
 RUN apt-get update && apt-get install -y librocksdb9.1 librocksdb-dev llvm llvm-dev clang libclang-dev
